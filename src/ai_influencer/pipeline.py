@@ -3,7 +3,8 @@ from pathlib import Path
 
 from rich.console import Console
 
-from . import db, queue_store
+from . import db, notifier, queue_store
+from .caption_agent import generate_caption
 from .character import get_character
 from .config import settings
 from .generator import GeneratedImage, generate
@@ -11,7 +12,7 @@ from .instagram import PolicyWarning, post_image
 from .linters import lint_caption
 from .metadata import c2pa_sign, tag_ai_generated
 from .moderation import check_image, check_prompt_safe
-from .prompts import build_alt_text, build_caption, build_prompt, sample_scene
+from .prompts import build_alt_text, build_prompt, sample_scene
 from .safety import preflight
 from .storage import upload_and_get_public_url
 
@@ -114,7 +115,7 @@ def run_once(
             media_id=None,
         )
 
-    caption = build_caption(character, image.scene)
+    caption = generate_caption(character, image.scene)
     alt_text = build_alt_text(character, image.scene)
 
     caption_lint = lint_caption(caption)
@@ -159,6 +160,7 @@ def run_once(
             warnings=image.warnings,
         )
         console.log(f"[magenta]queued for approval[/] id={item.id}")
+        notifier.notify_queued(image.local_path, item.id, caption)
         return PipelineResult(
             posted=False,
             queued=True,
@@ -194,6 +196,7 @@ def _upload_and_post(
         media_id = post_image(public_url, caption, alt_text=alt_text)
     except PolicyWarning as exc:
         console.log(f"[red]policy warning — kill-switch engaged[/] {exc}")
+        notifier.notify_killswitch(str(exc))
         db.record_post(
             character=character_name,
             location=scene.get("location", ""),
@@ -216,6 +219,7 @@ def _upload_and_post(
             scene=scene,
         )
     console.log(f"[green]posted[/] media_id={media_id}")
+    notifier.notify_posted(media_id, public_url)
     db.record_post(
         character=character_name,
         location=scene.get("location", ""),

@@ -1,0 +1,166 @@
+"""Mobile-friendly FastAPI approval UI.
+
+Run with: `influencer web --host 0.0.0.0 --port 8000`
+Protected by HTTP basic auth if WEB_PASSWORD is set.
+"""
+
+from __future__ import annotations
+
+import secrets
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+from . import db, pipeline, queue_store
+from .config import settings
+
+app = FastAPI(title="AI Influencer approval")
+security = HTTPBasic()
+
+
+def _auth(creds: HTTPBasicCredentials = Depends(security)) -> str:
+    if not settings.web_password:
+        return "anonymous"
+    ok_u = secrets.compare_digest(creds.username, settings.web_username)
+    ok_p = secrets.compare_digest(creds.password, settings.web_password)
+    if not (ok_u and ok_p):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid credentials",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return creds.username
+
+
+TEMPLATE = """<!doctype html>
+<html><head><meta charset="utf-8">
+<title>AI Influencer — approval</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body { font-family: system-ui, sans-serif; background:#111; color:#eee; margin:0; padding:16px; }
+h1 { font-size:18px; margin:0 0 16px; }
+.card { background:#1b1b1b; border:1px solid #2a2a2a; border-radius:10px; padding:12px; margin-bottom:16px; }
+img { max-width:100%; border-radius:8px; display:block; }
+pre { white-space:pre-wrap; word-break:break-word; font-size:13px; color:#cfcfcf; }
+.warn { color:#f4b73d; }
+form { display:inline; }
+button { font-size:16px; padding:10px 20px; border-radius:8px; border:0; margin-right:8px; cursor:pointer; }
+.approve { background:#2ecc71; color:#000; }
+.reject { background:#e74c3c; color:#fff; }
+.muted { color:#888; font-size:12px; }
+.toolbar { display:flex; gap:8px; margin-bottom:16px; }
+a { color:#7fd1ff; }
+</style></head><body>
+<h1>Pending ({count})</h1>
+<div class="toolbar">
+  <a href="/history">history</a> · <a href="/state">state</a>
+</div>
+{cards}
+{empty}
+</body></html>"""
+
+CARD = """<div class="card">
+<img src="/image/{id}" alt="preview">
+<p class="muted">{created} · id={id}</p>
+{warnings}
+<pre>{caption}</pre>
+<form method="post" action="/approve/{id}"><button class="approve" type="submit">Approve</button></form>
+<form method="post" action="/reject/{id}"><button class="reject" type="submit">Reject</button></form>
+</div>"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(_: str = Depends(_auth)) -> HTMLResponse:
+    items = queue_store.list_pending()
+    cards = []
+    for it in items:
+        import datetime as dt
+        created = dt.datetime.fromtimestamp(it.created_at).strftime("%Y-%m-%d %H:%M")
+        warn = (
+            f'<p class="warn">⚠ warnings: {", ".join(it.warnings)}</p>'
+            if it.warnings
+            else ""
+        )
+        cards.append(
+            CARD.format(
+                id=it.id,
+                created=created,
+                caption=_escape(it.caption),
+                warnings=warn,
+            )
+        )
+    empty = "" if items else "<p class='muted'>queue empty.</p>"
+    return HTMLResponse(
+        TEMPLATE.format(count=len(items), cards="\n".join(cards), empty=empty)
+    )
+
+
+@app.get("/image/{id}")
+def image(id: str, _: str = Depends(_auth)):
+    items = queue_store.list_pending()
+    for it in items:
+        if it.id.startswith(id):
+            p = Path(it.image_path)
+            if p.exists():
+                return FileResponse(p)
+    raise HTTPException(404)
+
+
+@app.post("/approve/{id}")
+def approve(id: str, _: str = Depends(_auth)) -> RedirectResponse:
+    queue_store.approve(id)
+    # Publish right away so the operator sees one fewer pending.
+    pipeline.drain_approved()
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/reject/{id}")
+def reject(id: str, _: str = Depends(_auth)) -> RedirectResponse:
+    queue_store.reject(id)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.get("/history", response_class=HTMLResponse)
+def history(_: str = Depends(_auth)) -> HTMLResponse:
+    rows = db.recent_posts(limit=30)
+    lines = [
+        f"<li>{_ts(r.ts)} · {_escape(r.location or '-')[:60]} · media={r.media_id or '-'}</li>"
+        for r in rows
+    ]
+    body = "<ul>" + "".join(lines) + "</ul>" if rows else "<p>no posts yet.</p>"
+    return HTMLResponse(
+        TEMPLATE.format(
+            count=len(rows), cards=body, empty=""
+        ).replace("Pending", "History")
+    )
+
+
+@app.get("/state", response_class=HTMLResponse)
+def state_view(_: str = Depends(_auth)) -> HTMLResponse:
+    from . import state
+    s = state.load()
+    rows = [
+        ("lora_url", s.lora_url or "—"),
+        ("lora_trigger", s.lora_trigger or "—"),
+        ("posts_24h", str(db.posts_in_last_24h())),
+        ("last_media_id", s.last_media_id or "—"),
+    ]
+    body = "<ul>" + "".join(f"<li><b>{k}</b>: {_escape(v)}</li>" for k, v in rows) + "</ul>"
+    return HTMLResponse(
+        TEMPLATE.format(count=0, cards=body, empty="").replace("Pending", "State")
+    )
+
+
+def _escape(s: str) -> str:
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _ts(t: float) -> str:
+    import datetime as dt
+    return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")

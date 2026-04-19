@@ -8,10 +8,13 @@ from apscheduler.triggers.cron import CronTrigger
 from rich.console import Console
 from rich.table import Table
 
-from . import db, insights as insights_mod, queue_store, state, training
+from . import db, insights as insights_mod, queue_store, state, training, video
+from .character import list_characters
 from .config import settings
+from .instagram import post_reel, post_story
 from .pipeline import drain_approved, run_once
 from .safety import preflight
+from .storage import upload_and_get_public_url
 
 app = typer.Typer(help="AI Instagram influencer generator & poster")
 console = Console()
@@ -140,6 +143,56 @@ def preflight_check() -> None:
         console.print("[green]OK[/] safe to post")
     else:
         console.print(f"[red]BLOCKED[/] {verdict.reason}")
+
+
+@app.command("personas")
+def personas() -> None:
+    """List known personas."""
+    for n in list_characters():
+        console.print(f"  {n}")
+
+
+@app.command("reel")
+def reel(
+    image_url: str = typer.Argument(..., help="Public URL of the still frame"),
+    caption: str = typer.Option("", help="Optional caption"),
+    motion: str = typer.Option(
+        "gentle natural motion, subtle hair movement, soft smile, cinematic",
+        help="Motion prompt",
+    ),
+    duration: int = typer.Option(5, help="Duration in seconds (5 or 10)"),
+) -> None:
+    """Animate a still into a Reel (Kling) and publish it."""
+    v = video.animate(image_url, motion, duration)
+    public = upload_and_get_public_url(v.local_path)
+    media_id = post_reel(public, caption or "AI-generated · Virtual model\n\n#aimodel #virtualinfluencer")
+    console.print(f"[green]reel posted[/] media_id={media_id}")
+
+
+@app.command("story")
+def story(
+    image_path_str: str = typer.Argument(..., help="Local image path"),
+) -> None:
+    """Publish an image Story (24h ephemeral)."""
+    from pathlib import Path as _Path
+    p = _Path(image_path_str)
+    if not p.exists():
+        console.print(f"[red]missing file:[/] {p}")
+        raise typer.Exit(1)
+    public = upload_and_get_public_url(p)
+    media_id = post_story(public)
+    console.print(f"[green]story posted[/] media_id={media_id}")
+
+
+@app.command("web")
+def web(
+    host: str = typer.Option("127.0.0.1", help="Host to bind"),
+    port: int = typer.Option(8000, help="Port"),
+) -> None:
+    """Start the mobile-friendly approval web UI."""
+    import uvicorn
+    from .web import app as web_app
+    uvicorn.run(web_app, host=host, port=port)
 
 
 @app.command("train-lora")

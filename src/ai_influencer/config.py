@@ -35,5 +35,12 @@ class Settings(BaseSettings):
     quiet_hours_end: int = Field(default=5, alias="QUIET_HOURS_END")
     max_posts_per_24h: int = Field(default=25, alias="MAX_POSTS_PER_24H")
 
+    # Integrations
+    anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
+    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
+    telegram_chat_id: str = Field(default="", alias="TELEGRAM_CHAT_ID")
+    web_username: str = Field(default="admin", alias="WEB_USERNAME")
+    web_password: str = Field(default="", alias="WEB_PASSWORD")
+
 
 settings = Settings()

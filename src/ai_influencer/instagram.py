@@ -131,3 +131,63 @@ def post_image(image_url: str, caption: str, alt_text: str | None = None) -> str
     creation_id = _create_media_container(image_url, caption, alt_text)
     _wait_ready(creation_id)
     return _publish(creation_id)
+
+
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=20))
+def _create_reel_container(video_url: str, caption: str, cover_url: str | None) -> str:
+    data = {
+        "media_type": "REELS",
+        "video_url": video_url,
+        "caption": caption,
+        "share_to_feed": "true",
+        "access_token": settings.ig_access_token,
+    }
+    if cover_url:
+        data["cover_url"] = cover_url
+    r = requests.post(
+        f"{GRAPH_BASE}/{settings.ig_user_id}/media", data=data, timeout=30
+    )
+    if r.status_code >= 400:
+        _handle_meta_error(r.status_code, r.text)
+    cid = r.json().get("id")
+    if not cid:
+        raise InstagramError(f"No reel creation id: {r.text}")
+    return cid
+
+
+def post_reel(video_url: str, caption: str, cover_url: str | None = None) -> str:
+    """Publish a Reel. Video must be publicly reachable MP4, 3-90s, 9:16 preferred."""
+    _require_credentials()
+    check_publishing_limit()
+    cid = _create_reel_container(video_url, caption, cover_url)
+    # Reels encoding takes longer than photos.
+    _wait_ready(cid, timeout_s=600)
+    return _publish(cid)
+
+
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=20))
+def _create_story_container(image_url: str) -> str:
+    r = requests.post(
+        f"{GRAPH_BASE}/{settings.ig_user_id}/media",
+        data={
+            "media_type": "STORIES",
+            "image_url": image_url,
+            "access_token": settings.ig_access_token,
+        },
+        timeout=30,
+    )
+    if r.status_code >= 400:
+        _handle_meta_error(r.status_code, r.text)
+    cid = r.json().get("id")
+    if not cid:
+        raise InstagramError(f"No story creation id: {r.text}")
+    return cid
+
+
+def post_story(image_url: str) -> str:
+    """Publish an image Story (ephemeral 24h). No caption field per Graph API."""
+    _require_credentials()
+    check_publishing_limit()
+    cid = _create_story_container(image_url)
+    _wait_ready(cid, timeout_s=180)
+    return _publish(cid)
