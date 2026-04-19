@@ -1,0 +1,29 @@
+[project]
+name = "ai-influencer"
+version = "0.1.0"
+description = "AI Instagram model generator and auto-poster"
+requires-python = ">=3.10"
+dependencies = [
+    "fal-client>=0.5.0",
+    "requests>=2.32.0",
+    "python-dotenv>=1.0.1",
+    "pydantic>=2.8.0",
+    "pydantic-settings>=2.4.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "Pillow>=10.4.0",
+    "nudenet>=3.4.0",
+    "apscheduler>=3.10.4",
+    "tenacity>=9.0.0",
+    "boto3>=1.34.0",
+]
+
+[project.scripts]
+influencer = "ai_influencer.cli:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
