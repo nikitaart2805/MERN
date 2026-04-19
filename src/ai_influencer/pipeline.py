@@ -12,7 +12,8 @@ from .instagram import PolicyWarning, post_image
 from .linters import lint_caption
 from .metadata import c2pa_sign, tag_ai_generated
 from .moderation import check_image, check_prompt_safe
-from .prompts import build_alt_text, build_prompt, sample_scene
+from .optimizer import sample_optimized_scene
+from .prompts import build_alt_text, build_prompt
 from .safety import preflight
 from .storage import upload_and_get_public_url
 
@@ -32,14 +33,15 @@ class PipelineResult:
 
 
 def _pick_fresh_scene(character_name: str, max_tries: int = 25):
-    """Avoid repeating a scene used within the last 14 days."""
+    """Avoid repeating a scene used within the last 14 days. Uses insights-driven
+    sampling once we have ≥10 posts with insights."""
     for _ in range(max_tries):
-        scene = sample_scene()
+        scene = sample_optimized_scene()
         h = db.scene_hash(character_name, scene.location, scene.outfit, scene.pose)
         if not db.scene_seen_recently(h):
             return scene, h
     # Exhausted — accept duplication rather than block posting.
-    scene = sample_scene()
+    scene = sample_optimized_scene()
     return scene, db.scene_hash(character_name, scene.location, scene.outfit, scene.pose)
 
 

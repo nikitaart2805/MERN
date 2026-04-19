@@ -1,12 +1,14 @@
-"""Lightweight JSON-backed runtime state — LoRA URL, last-post info, counters."""
+"""Lightweight JSON-backed runtime state — LoRA URL, last-post info, counters.
+
+State is persona-scoped: each CHARACTER_NAME gets its own file on disk.
+"""
 
 from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 
-STATE_PATH = Path("state.json")
+from . import paths
 
 
 @dataclass
@@ -16,18 +18,19 @@ class AppState:
     lora_trained_at: float = 0.0
     last_post_ts: float = 0.0
     last_media_id: str = ""
-    posts_today: dict = field(default_factory=dict)  # {"YYYY-MM-DD": count}
+    posts_today: dict = field(default_factory=dict)
 
 
 def load() -> AppState:
-    if not STATE_PATH.exists():
+    p = paths.state_path()
+    if not p.exists():
         return AppState()
     try:
-        data = json.loads(STATE_PATH.read_text())
+        data = json.loads(p.read_text())
         return AppState(**data)
     except (json.JSONDecodeError, TypeError):
         return AppState()
 
 
 def save(state: AppState) -> None:
-    STATE_PATH.write_text(json.dumps(asdict(state), indent=2))
+    paths.state_path().write_text(json.dumps(asdict(state), indent=2))

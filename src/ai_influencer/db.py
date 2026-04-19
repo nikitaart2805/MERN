@@ -1,4 +1,8 @@
-"""SQLite-backed post history and scene-dedup index."""
+"""SQLite-backed post history and scene-dedup index.
+
+DB is persona-scoped via paths.db_path() — each CHARACTER_NAME gets its own
+history file, so personas don't poison each other's dedup window.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +11,8 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 
-DB_PATH = Path("ai_influencer.db")
+from . import paths
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -44,7 +47,7 @@ CREATE TABLE IF NOT EXISTS insights (
 
 @contextmanager
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(paths.db_path())
     conn.row_factory = sqlite3.Row
     try:
         yield conn

@@ -42,5 +42,9 @@ class Settings(BaseSettings):
     web_username: str = Field(default="admin", alias="WEB_USERNAME")
     web_password: str = Field(default="", alias="WEB_PASSWORD")
 
+    meta_webhook_verify_token: str = Field(default="", alias="META_WEBHOOK_VERIFY_TOKEN")
+    meta_app_secret: str = Field(default="", alias="META_APP_SECRET")
+    dm_auto_reply: bool = Field(default=False, alias="DM_AUTO_REPLY")
+
 
 settings = Settings()

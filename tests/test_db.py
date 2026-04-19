@@ -4,8 +4,9 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    from ai_influencer import config as cfg
+    monkeypatch.setattr(cfg.settings, "character_name", "test_persona")
     from ai_influencer import db
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "t.db")
     db.init()
     yield
 
@@ -38,16 +39,13 @@ def test_record_and_detect_recent_scene():
 
 def test_posts_in_last_24h_counts_only_published():
     from ai_influencer import db
-    db.record_post("Aria", "a", "b", "c", "x", None, None, None)  # queued only
-    db.record_post("Aria", "a2", "b", "c", "x", "m1", "u", "p")  # published
-    db.record_post("Aria", "a3", "b", "c", "x", "m2", "u", "p")  # published
+    db.record_post("Aria", "a", "b", "c", "x", None, None, None)
+    db.record_post("Aria", "a2", "b", "c", "x", "m1", "u", "p")
+    db.record_post("Aria", "a3", "b", "c", "x", "m2", "u", "p")
     assert db.posts_in_last_24h() == 2
 
 
 def test_insights_upsert():
     from ai_influencer import db
-    db.save_insights("m1", reach=100, impressions=200, likes=10,
-                     comments=1, saved=2, raw_json="{}")
-    db.save_insights("m1", reach=150, impressions=300, likes=20,
-                     comments=2, saved=3, raw_json="{}")
-    # Should not raise; PRIMARY KEY upsert works.
+    db.save_insights("m1", 100, 200, 10, 1, 2, "{}")
+    db.save_insights("m1", 150, 300, 20, 2, 3, "{}")

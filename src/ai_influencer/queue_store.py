@@ -13,7 +13,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .config import settings
+from . import paths
 
 
 @dataclass
@@ -28,7 +28,7 @@ class QueueItem:
 
 
 def _root() -> Path:
-    return Path(settings.approval_queue_dir)
+    return paths.queue_root()
 
 
 def _pending_dir() -> Path:

@@ -8,7 +8,7 @@ from apscheduler.triggers.cron import CronTrigger
 from rich.console import Console
 from rich.table import Table
 
-from . import db, insights as insights_mod, queue_store, state, training, video
+from . import db, dm_agent, insights as insights_mod, queue_store, state, training, video
 from .character import list_characters
 from .config import settings
 from .instagram import post_reel, post_story
@@ -143,6 +143,28 @@ def preflight_check() -> None:
         console.print("[green]OK[/] safe to post")
     else:
         console.print(f"[red]BLOCKED[/] {verdict.reason}")
+
+
+@app.command("dm-reply")
+def dm_reply(
+    message: str = typer.Argument(..., help="Simulated incoming DM text"),
+) -> None:
+    """Dry-run the DM reply generator against a given message."""
+    ctx = dm_agent.DmContext(
+        sender_id="cli", text=message, persona_name=settings.character_name
+    )
+    reply = dm_agent.generate_reply(ctx)
+    console.print(f"[green]reply[/] {reply}")
+
+
+@app.command("dm-send")
+def dm_send(
+    recipient_id: str = typer.Argument(..., help="IGSID of the recipient"),
+    text: str = typer.Argument(..., help="Message body"),
+) -> None:
+    """Send a DM via the Messenger Platform API (24h window applies)."""
+    mid = dm_agent.send_dm(recipient_id, text)
+    console.print(f"[green]sent[/] message_id={mid}")
 
 
 @app.command("personas")

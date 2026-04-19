@@ -5,13 +5,13 @@ import pytest
 def _tmpdir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     from ai_influencer import config as cfg
-    monkeypatch.setattr(cfg.settings, "approval_queue_dir", str(tmp_path / "q"))
+    monkeypatch.setattr(cfg.settings, "character_name", "test_persona")
     yield
 
 
 def _make_img(p):
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(b"\xff\xd8\xff\xd9")  # tiny fake JPEG
+    p.write_bytes(b"\xff\xd8\xff\xd9")
 
 
 def test_enqueue_approve_pop(tmp_path):

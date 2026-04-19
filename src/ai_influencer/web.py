@@ -6,14 +6,16 @@ Protected by HTTP basic auth if WEB_PASSWORD is set.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from . import db, pipeline, queue_store
+from . import db, dm_agent, pipeline, queue_store
 from .config import settings
 
 app = FastAPI(title="AI Influencer approval")
@@ -164,3 +166,60 @@ def _escape(s: str) -> str:
 def _ts(t: float) -> str:
     import datetime as dt
     return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+
+
+# --- Meta Messenger Platform webhook for DM auto-responder -----------------
+
+@app.get("/webhook/meta", response_class=PlainTextResponse)
+def meta_verify(
+    mode: str = Query(..., alias="hub.mode"),
+    token: str = Query(..., alias="hub.verify_token"),
+    challenge: str = Query(..., alias="hub.challenge"),
+) -> str:
+    """Meta calls this once during webhook subscription to verify us."""
+    if mode == "subscribe" and token == settings.meta_webhook_verify_token:
+        return challenge
+    raise HTTPException(status_code=403, detail="verification failed")
+
+
+def _verify_signature(raw_body: bytes, signature_header: str | None) -> bool:
+    """Verify X-Hub-Signature-256 per Meta Messenger Platform docs."""
+    if not signature_header or not settings.meta_app_secret:
+        return False
+    if not signature_header.startswith("sha256="):
+        return False
+    expected = hmac.new(
+        settings.meta_app_secret.encode(),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature_header.removeprefix("sha256="), expected)
+
+
+@app.post("/webhook/meta")
+async def meta_incoming(request: Request) -> dict:
+    raw = await request.body()
+    if not _verify_signature(raw, request.headers.get("X-Hub-Signature-256")):
+        raise HTTPException(status_code=401, detail="bad signature")
+    payload = await request.json()
+    processed = 0
+    for entry in payload.get("entry", []):
+        for messaging in entry.get("messaging", []):
+            msg = messaging.get("message") or {}
+            text = (msg.get("text") or "").strip()
+            sender = (messaging.get("sender") or {}).get("id")
+            if not (text and sender):
+                continue
+            ctx = dm_agent.DmContext(
+                sender_id=sender,
+                text=text,
+                persona_name=settings.character_name,
+            )
+            reply = dm_agent.generate_reply(ctx)
+            if settings.dm_auto_reply:
+                try:
+                    dm_agent.send_dm(sender, reply)
+                except Exception:
+                    pass
+            processed += 1
+    return {"processed": processed}

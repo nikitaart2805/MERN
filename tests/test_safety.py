@@ -1,6 +1,4 @@
-import os
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
@@ -9,8 +7,7 @@ import pytest
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     from ai_influencer import config as cfg
-    # Point kill-switch to tmp cwd.
-    monkeypatch.setattr(cfg.settings, "kill_switch_file", ".kill_switch")
+    monkeypatch.setattr(cfg.settings, "character_name", "test_persona")
     yield
 
 
@@ -22,14 +19,14 @@ def test_preflight_ok_by_default(monkeypatch):
 
 
 def test_killswitch_blocks(monkeypatch):
-    from ai_influencer import safety
+    from ai_influencer import paths, safety
     monkeypatch.setattr(safety, "in_quiet_hours", lambda *_: False)
     monkeypatch.setattr(safety, "in_warmup", lambda: False)
     safety.engage_kill_switch("test", hours=1)
     v = safety.preflight()
     assert not v.ok
     assert "kill_switch" in v.reason
-    Path(".kill_switch").unlink()
+    paths.kill_switch_path().unlink()
 
 
 def test_warmup_blocks_when_account_fresh(monkeypatch):
@@ -46,7 +43,6 @@ def test_warmup_blocks_when_account_fresh(monkeypatch):
 
 def test_quiet_hours_block():
     from ai_influencer import safety
-    # Simulate 3 AM in the configured timezone.
     now = datetime(2026, 4, 19, 3, 0, tzinfo=timezone.utc)
     assert safety.in_quiet_hours(now)
 

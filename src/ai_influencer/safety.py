@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from . import paths
 from .config import settings
 
 
@@ -18,7 +19,7 @@ class SafetyVerdict:
 
 
 def kill_switch_engaged() -> bool:
-    return Path(settings.kill_switch_file).exists()
+    return paths.kill_switch_path().exists()
 
 
 def engage_kill_switch(reason: str, hours: int = 72) -> None:
@@ -26,13 +27,13 @@ def engage_kill_switch(reason: str, hours: int = 72) -> None:
     its `until` timestamp passes. Used on the first Meta warning to stop
     strike compounding."""
     until = datetime.now(timezone.utc) + timedelta(hours=hours)
-    Path(settings.kill_switch_file).write_text(
+    paths.kill_switch_path().write_text(
         f"until={until.isoformat()}\nreason={reason}\n"
     )
 
 
 def kill_switch_expired() -> bool:
-    path = Path(settings.kill_switch_file)
+    path = paths.kill_switch_path()
     if not path.exists():
         return True
     try:
