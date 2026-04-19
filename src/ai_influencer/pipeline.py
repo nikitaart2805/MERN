@@ -3,14 +3,15 @@ from pathlib import Path
 
 from rich.console import Console
 
+from . import db, queue_store
 from .character import get_character
 from .config import settings
 from .generator import GeneratedImage, generate
 from .instagram import PolicyWarning, post_image
 from .linters import lint_caption
+from .metadata import c2pa_sign, tag_ai_generated
 from .moderation import check_image, check_prompt_safe
 from .prompts import build_alt_text, build_caption, build_prompt, sample_scene
-from . import queue_store
 from .safety import preflight
 from .storage import upload_and_get_public_url
 
@@ -26,12 +27,25 @@ class PipelineResult:
     caption: str
     public_url: str | None
     media_id: str | None
+    scene: dict | None = None
+
+
+def _pick_fresh_scene(character_name: str, max_tries: int = 25):
+    """Avoid repeating a scene used within the last 14 days."""
+    for _ in range(max_tries):
+        scene = sample_scene()
+        h = db.scene_hash(character_name, scene.location, scene.outfit, scene.pose)
+        if not db.scene_seen_recently(h):
+            return scene, h
+    # Exhausted — accept duplication rather than block posting.
+    scene = sample_scene()
+    return scene, db.scene_hash(character_name, scene.location, scene.outfit, scene.pose)
 
 
 def _generate_safe(output_dir: Path, max_retries: int = 3) -> GeneratedImage | None:
     character = get_character(settings.character_name)
     for attempt in range(1, max_retries + 1):
-        scene = sample_scene()
+        scene, _ = _pick_fresh_scene(character.name)
         prompt = build_prompt(character, scene)
 
         prompt_lint = check_prompt_safe(prompt)
@@ -53,7 +67,7 @@ def _generate_safe(output_dir: Path, max_retries: int = 3) -> GeneratedImage | N
 
         if mod.needs_review:
             console.log(f"[yellow]image needs review[/] {mod.warnings}")
-            image.warnings = mod.warnings  # type: ignore[attr-defined]
+            image.warnings = list(mod.warnings)
         return image
     return None
 
@@ -69,6 +83,18 @@ def run_once(
             posted=False,
             queued=False,
             skipped_reason=f"preflight: {verdict.reason}",
+            image_path=None,
+            caption="",
+            public_url=None,
+            media_id=None,
+        )
+
+    posts_24h = db.posts_in_last_24h()
+    if posts_24h >= settings.max_posts_per_24h:
+        return PipelineResult(
+            posted=False,
+            queued=False,
+            skipped_reason=f"daily_cap: {posts_24h}/{settings.max_posts_per_24h}",
             image_path=None,
             caption="",
             public_url=None,
@@ -102,7 +128,14 @@ def run_once(
             caption=caption,
             public_url=None,
             media_id=None,
+            scene=asdict(image.scene),
         )
+
+    # Embed AI-generation provenance before any upload.
+    tag_ai_generated(image.local_path, character.name, alt_text)
+    signed_path = c2pa_sign(image.local_path)
+    if signed_path != image.local_path:
+        image.local_path = signed_path
 
     if dry_run:
         console.log("[blue]dry-run: not uploading or posting[/]")
@@ -114,16 +147,16 @@ def run_once(
             caption=caption,
             public_url=None,
             media_id=None,
+            scene=asdict(image.scene),
         )
 
-    warnings = getattr(image, "warnings", []) or []
-    if settings.require_approval or warnings:
+    if settings.require_approval or image.warnings:
         item = queue_store.enqueue(
             image_path=image.local_path,
             caption=caption,
             alt_text=alt_text,
             scene=asdict(image.scene),
-            warnings=warnings,
+            warnings=image.warnings,
         )
         console.log(f"[magenta]queued for approval[/] id={item.id}")
         return PipelineResult(
@@ -134,17 +167,26 @@ def run_once(
             caption=caption,
             public_url=None,
             media_id=None,
+            scene=asdict(image.scene),
         )
 
-    return _upload_and_post(
+    result = _upload_and_post(
         image_path=image.local_path,
         caption=caption,
         alt_text=alt_text,
+        scene=asdict(image.scene),
+        character_name=character.name,
     )
+    return result
 
 
 def _upload_and_post(
-    image_path: Path, caption: str, alt_text: str
+    image_path: Path,
+    caption: str,
+    alt_text: str,
+    scene: dict,
+    character_name: str,
+    approved_id: str | None = None,
 ) -> PipelineResult:
     public_url = upload_and_get_public_url(image_path)
     console.log(f"[green]uploaded[/] {public_url}")
@@ -152,6 +194,17 @@ def _upload_and_post(
         media_id = post_image(public_url, caption, alt_text=alt_text)
     except PolicyWarning as exc:
         console.log(f"[red]policy warning — kill-switch engaged[/] {exc}")
+        db.record_post(
+            character=character_name,
+            location=scene.get("location", ""),
+            outfit=scene.get("outfit", ""),
+            pose=scene.get("pose", ""),
+            caption=caption,
+            media_id=None,
+            public_url=public_url,
+            image_path=str(image_path),
+            approved_id=approved_id,
+        )
         return PipelineResult(
             posted=False,
             queued=False,
@@ -160,8 +213,20 @@ def _upload_and_post(
             caption=caption,
             public_url=public_url,
             media_id=None,
+            scene=scene,
         )
     console.log(f"[green]posted[/] media_id={media_id}")
+    db.record_post(
+        character=character_name,
+        location=scene.get("location", ""),
+        outfit=scene.get("outfit", ""),
+        pose=scene.get("pose", ""),
+        caption=caption,
+        media_id=media_id,
+        public_url=public_url,
+        image_path=str(image_path),
+        approved_id=approved_id,
+    )
     return PipelineResult(
         posted=True,
         queued=False,
@@ -170,16 +235,17 @@ def _upload_and_post(
         caption=caption,
         public_url=public_url,
         media_id=media_id,
+        scene=scene,
     )
 
 
 def drain_approved() -> list[PipelineResult]:
-    """Publish all items previously approved via `influencer approve`."""
     results: list[PipelineResult] = []
     verdict = preflight()
     if not verdict.ok:
         console.log(f"[red]preflight refused[/] {verdict.reason}")
         return results
+    character = get_character(settings.character_name)
     while (item := queue_store.pop_approved()) is not None:
         console.log(f"[blue]draining approved[/] {item.id}")
         results.append(
@@ -187,6 +253,9 @@ def drain_approved() -> list[PipelineResult]:
                 image_path=Path(item.image_path),
                 caption=item.caption,
                 alt_text=item.alt_text,
+                scene=item.scene,
+                character_name=character.name,
+                approved_id=item.id,
             )
         )
     return results

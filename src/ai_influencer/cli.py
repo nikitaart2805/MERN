@@ -8,7 +8,7 @@ from apscheduler.triggers.cron import CronTrigger
 from rich.console import Console
 from rich.table import Table
 
-from . import queue_store
+from . import db, insights as insights_mod, queue_store, state, training
 from .config import settings
 from .pipeline import drain_approved, run_once
 from .safety import preflight
@@ -140,6 +140,52 @@ def preflight_check() -> None:
         console.print("[green]OK[/] safe to post")
     else:
         console.print(f"[red]BLOCKED[/] {verdict.reason}")
+
+
+@app.command("train-lora")
+def train_lora(
+    count: int = typer.Option(24, help="Number of bootstrap images to generate"),
+    steps: int = typer.Option(1500, help="LoRA training steps"),
+) -> None:
+    """Bootstrap a dataset via PuLID and train a character LoRA on fal.ai."""
+    result = training.bootstrap_and_train(count=count, steps=steps)
+    console.print(f"[green]training result[/] {result}")
+
+
+@app.command("history")
+def history(limit: int = typer.Option(20, help="Rows to show")) -> None:
+    """Show recent posts from the local SQLite history."""
+    rows = db.recent_posts(limit=limit)
+    if not rows:
+        console.print("[yellow]no posts yet[/]")
+        return
+    table = Table(title="Recent posts")
+    table.add_column("ts")
+    table.add_column("media_id")
+    table.add_column("location")
+    table.add_column("outfit")
+    for r in rows:
+        ts = datetime.fromtimestamp(r.ts).strftime("%Y-%m-%d %H:%M")
+        table.add_row(ts, r.media_id or "-", r.location[:40], r.outfit[:30])
+    console.print(table)
+
+
+@app.command("refresh-insights")
+def refresh_insights(limit: int = typer.Option(20, help="Recent posts to refresh")) -> None:
+    """Pull per-post reach/likes/comments from Meta Graph and store in SQLite."""
+    n = insights_mod.refresh_recent(limit=limit)
+    console.print(f"[green]insights refreshed[/] {n} posts")
+
+
+@app.command("state")
+def show_state() -> None:
+    """Show runtime state (trained LoRA URL, last post, etc.)."""
+    s = state.load()
+    console.print(f"  lora_url:       {s.lora_url or '<untrained>'}")
+    console.print(f"  lora_trigger:   {s.lora_trigger or '<unset>'}")
+    if s.lora_trained_at:
+        console.print(f"  trained_at:     {datetime.fromtimestamp(s.lora_trained_at).isoformat(timespec='seconds')}")
+    console.print(f"  last_media_id:  {s.last_media_id or '<none>'}")
 
 
 @app.command("check-config")
