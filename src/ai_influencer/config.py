@@ -25,5 +25,15 @@ class Settings(BaseSettings):
     posts_per_day: int = Field(default=2, alias="POSTS_PER_DAY")
     timezone: str = Field(default="Europe/Berlin", alias="TIMEZONE")
 
+    # Compliance — critical for survival under 2025 Meta AI moderation regime
+    account_created_at: str = Field(default="", alias="ACCOUNT_CREATED_AT")
+    require_approval: bool = Field(default=True, alias="REQUIRE_APPROVAL")
+    kill_switch_file: str = Field(default=".kill_switch", alias="KILL_SWITCH_FILE")
+    approval_queue_dir: str = Field(default="queue", alias="APPROVAL_QUEUE_DIR")
+    warmup_days: int = Field(default=21, alias="WARMUP_DAYS")
+    quiet_hours_start: int = Field(default=2, alias="QUIET_HOURS_START")
+    quiet_hours_end: int = Field(default=5, alias="QUIET_HOURS_END")
+    max_posts_per_24h: int = Field(default=25, alias="MAX_POSTS_PER_24H")
+
 
 settings = Settings()

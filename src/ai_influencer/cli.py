@@ -1,3 +1,4 @@
+import random
 from datetime import datetime
 from pathlib import Path
 
@@ -5,12 +6,27 @@ import typer
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from rich.console import Console
+from rich.table import Table
 
+from . import queue_store
 from .config import settings
-from .pipeline import run_once
+from .pipeline import drain_approved, run_once
+from .safety import preflight
 
 app = typer.Typer(help="AI Instagram influencer generator & poster")
 console = Console()
+
+
+def _allowed_hours() -> list[int]:
+    """Posting hours excluding quiet window, distributed across the day."""
+    per_day = max(1, min(settings.posts_per_day, 6))
+    start = settings.quiet_hours_end
+    end = settings.quiet_hours_start
+    if end <= start:
+        end += 24
+    span = end - start
+    step = max(1, span // per_day)
+    return [(start + i * step) % 24 for i in range(per_day)]
 
 
 @app.command()
@@ -18,42 +34,117 @@ def generate(
     output: Path = typer.Option(Path("output"), help="Output directory"),
     dry_run: bool = typer.Option(False, help="Generate only, do not upload/post"),
 ) -> None:
-    """Generate and post a single image."""
+    """Generate a single image; post immediately if REQUIRE_APPROVAL=false."""
     result = run_once(output_dir=output, dry_run=dry_run)
     if result.posted:
         console.print(f"[bold green]POSTED[/] media_id={result.media_id}")
+    elif result.queued:
+        console.print(f"[bold magenta]QUEUED[/] awaiting approval")
     else:
         console.print(f"[bold yellow]SKIPPED[/] reason={result.skipped_reason}")
-    if result.image.local_path:
-        console.print(f"image: {result.image.local_path}")
-    console.print(f"caption:\n{result.caption}")
+    if result.image_path:
+        console.print(f"image: {result.image_path}")
+    if result.caption:
+        console.print(f"caption:\n{result.caption}")
 
 
 @app.command()
 def schedule(
     output: Path = typer.Option(Path("output"), help="Output directory"),
+    jitter_minutes: int = typer.Option(30, help="Random offset ±N minutes"),
 ) -> None:
-    """Run scheduled posting according to POSTS_PER_DAY."""
-    per_day = max(1, min(settings.posts_per_day, 6))
-    hours = sorted({(9 + i * (12 // per_day)) % 24 for i in range(per_day)})
+    """Run scheduled generation. Quiet hours, warm-up and kill-switch are enforced."""
+    hours = _allowed_hours()
     scheduler = BlockingScheduler(timezone=settings.timezone)
+
+    def job() -> None:
+        # Extra per-run jitter so the real post time never matches the cron slot.
+        import time
+        time.sleep(random.uniform(0, jitter_minutes * 60))
+        run_once(output_dir=output)
+
     for h in hours:
-        scheduler.add_job(
-            lambda: run_once(output_dir=output),
-            CronTrigger(hour=h, minute=0),
-            id=f"post_{h}",
-            misfire_grace_time=600,
+        # Randomize minute each trigger to avoid :00 / :30 fingerprinting.
+        trigger = CronTrigger(
+            hour=h,
+            minute=random.randint(3, 57),
+            timezone=settings.timezone,
         )
+        scheduler.add_job(job, trigger, id=f"post_{h}", misfire_grace_time=600)
+
     console.print(
         f"[bold]scheduler started[/] tz={settings.timezone} hours={hours} "
-        f"now={datetime.now().isoformat(timespec='seconds')}"
+        f"jitter=±{jitter_minutes}min now={datetime.now().isoformat(timespec='seconds')}"
     )
     scheduler.start()
 
 
+@app.command("drain")
+def drain(
+    output: Path = typer.Option(Path("output"), help="Output directory"),
+) -> None:
+    """Publish all items already approved via `influencer approve`."""
+    results = drain_approved()
+    if not results:
+        console.print("[yellow]nothing approved to drain[/]")
+        return
+    for r in results:
+        if r.posted:
+            console.print(f"[green]POSTED[/] media_id={r.media_id}")
+        else:
+            console.print(f"[yellow]SKIPPED[/] {r.skipped_reason}")
+
+
+@app.command("queue")
+def queue() -> None:
+    """List items pending approval."""
+    items = queue_store.list_pending()
+    if not items:
+        console.print("[yellow]queue empty[/]")
+        return
+    table = Table(title="Pending approval")
+    table.add_column("id")
+    table.add_column("created")
+    table.add_column("warnings")
+    table.add_column("caption")
+    for it in items:
+        ts = datetime.fromtimestamp(it.created_at).strftime("%Y-%m-%d %H:%M")
+        table.add_row(
+            it.id,
+            ts,
+            ", ".join(it.warnings) or "-",
+            it.caption.split("\n")[0][:60],
+        )
+    console.print(table)
+
+
 @app.command()
+def approve(id_prefix: str) -> None:
+    """Approve a queued item by id prefix."""
+    item = queue_store.approve(id_prefix)
+    console.print(f"[green]approved[/] {item.id} — run `influencer drain` to publish")
+
+
+@app.command()
+def reject(id_prefix: str) -> None:
+    """Reject a queued item and delete its image."""
+    item = queue_store.reject(id_prefix)
+    console.print(f"[red]rejected[/] {item.id}")
+
+
+@app.command("preflight-check")
+def preflight_check() -> None:
+    """Explain why the scheduler would or would not post right now."""
+    verdict = preflight()
+    if verdict.ok:
+        console.print("[green]OK[/] safe to post")
+    else:
+        console.print(f"[red]BLOCKED[/] {verdict.reason}")
+
+
+@app.command("check-config")
 def check_config() -> None:
-    """Print current configuration (redacted) and sanity-check."""
+    """Print current configuration (redacted)."""
     def mask(v: str) -> str:
         return (v[:4] + "…") if v else "<unset>"
 
@@ -67,6 +158,12 @@ def check_config() -> None:
     console.print(f"  REFERENCE_IMAGE:    {settings.character_reference_image_url or '<unset>'}")
     console.print(f"  POSTS_PER_DAY:      {settings.posts_per_day}")
     console.print(f"  TIMEZONE:           {settings.timezone}")
+    console.print(f"  REQUIRE_APPROVAL:   {settings.require_approval}")
+    console.print(f"  WARMUP_DAYS:        {settings.warmup_days}")
+    console.print(f"  QUIET_HOURS:        {settings.quiet_hours_start:02d}:00-{settings.quiet_hours_end:02d}:00")
+    console.print(f"  MAX_POSTS_PER_24H:  {settings.max_posts_per_24h}")
+    console.print(f"  KILL_SWITCH_FILE:   {settings.kill_switch_file}")
+    console.print(f"  APPROVAL_QUEUE:     {settings.approval_queue_dir}")
 
 
 if __name__ == "__main__":

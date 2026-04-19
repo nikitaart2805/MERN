@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from rich.console import Console
@@ -6,9 +6,12 @@ from rich.console import Console
 from .character import get_character
 from .config import settings
 from .generator import GeneratedImage, generate
-from .instagram import post_image
-from .moderation import check_image
-from .prompts import build_caption, sample_scene
+from .instagram import PolicyWarning, post_image
+from .linters import lint_caption
+from .moderation import check_image, check_prompt_safe
+from .prompts import build_alt_text, build_caption, build_prompt, sample_scene
+from . import queue_store
+from .safety import preflight
 from .storage import upload_and_get_public_url
 
 console = Console()
@@ -16,73 +19,174 @@ console = Console()
 
 @dataclass
 class PipelineResult:
-    image: GeneratedImage
-    caption: str
-    public_url: str
-    media_id: str | None
     posted: bool
-    skipped_reason: str | None = None
+    queued: bool
+    skipped_reason: str | None
+    image_path: str | None
+    caption: str
+    public_url: str | None
+    media_id: str | None
+
+
+def _generate_safe(output_dir: Path, max_retries: int = 3) -> GeneratedImage | None:
+    character = get_character(settings.character_name)
+    for attempt in range(1, max_retries + 1):
+        scene = sample_scene()
+        prompt = build_prompt(character, scene)
+
+        prompt_lint = check_prompt_safe(prompt)
+        if not prompt_lint.ok:
+            console.log(f"[red]prompt blocked[/] {prompt_lint.violations}")
+            continue
+
+        console.log(f"[cyan]attempt {attempt}[/] location={scene.location!r}")
+        image = generate(character, scene, output_dir)
+
+        mod = check_image(image.local_path)
+        if mod.violations:
+            console.log(f"[yellow]image blocked[/] {mod.violations}, regenerating")
+            try:
+                image.local_path.unlink()
+            except OSError:
+                pass
+            continue
+
+        if mod.needs_review:
+            console.log(f"[yellow]image needs review[/] {mod.warnings}")
+            image.warnings = mod.warnings  # type: ignore[attr-defined]
+        return image
+    return None
 
 
 def run_once(
     output_dir: Path = Path("output"),
     dry_run: bool = False,
-    max_retries: int = 3,
 ) -> PipelineResult:
+    verdict = preflight()
+    if not verdict.ok:
+        console.log(f"[red]preflight refused[/] {verdict.reason}")
+        return PipelineResult(
+            posted=False,
+            queued=False,
+            skipped_reason=f"preflight: {verdict.reason}",
+            image_path=None,
+            caption="",
+            public_url=None,
+            media_id=None,
+        )
+
     character = get_character(settings.character_name)
-
-    last_violations: list[str] = []
-    image: GeneratedImage | None = None
-    for attempt in range(1, max_retries + 1):
-        scene = sample_scene()
-        console.log(f"[cyan]attempt {attempt}[/] location={scene.location!r}")
-        image = generate(character, scene, output_dir)
-
-        mod = check_image(image.local_path)
-        if mod.safe:
-            console.log("[green]moderation passed[/]")
-            break
-        last_violations = mod.violations
-        console.log(f"[yellow]moderation blocked[/] {mod.violations}, regenerating")
-        try:
-            image.local_path.unlink()
-        except OSError:
-            pass
-        image = None
-
+    image = _generate_safe(output_dir)
     if image is None:
         return PipelineResult(
-            image=GeneratedImage(prompt="", local_path=Path(), remote_url="", scene=sample_scene()),
-            caption="",
-            public_url="",
-            media_id=None,
             posted=False,
-            skipped_reason=f"moderation failed after {max_retries} retries: {last_violations}",
+            queued=False,
+            skipped_reason="moderation_retries_exhausted",
+            image_path=None,
+            caption="",
+            public_url=None,
+            media_id=None,
         )
 
     caption = build_caption(character, image.scene)
+    alt_text = build_alt_text(character, image.scene)
+
+    caption_lint = lint_caption(caption)
+    if not caption_lint.ok:
+        console.log(f"[red]caption blocked[/] {caption_lint.violations}")
+        return PipelineResult(
+            posted=False,
+            queued=False,
+            skipped_reason=f"caption_lint: {caption_lint.violations}",
+            image_path=str(image.local_path),
+            caption=caption,
+            public_url=None,
+            media_id=None,
+        )
 
     if dry_run:
         console.log("[blue]dry-run: not uploading or posting[/]")
         return PipelineResult(
-            image=image,
-            caption=caption,
-            public_url="",
-            media_id=None,
             posted=False,
+            queued=False,
             skipped_reason="dry_run",
+            image_path=str(image.local_path),
+            caption=caption,
+            public_url=None,
+            media_id=None,
         )
 
-    public_url = upload_and_get_public_url(image.local_path)
+    warnings = getattr(image, "warnings", []) or []
+    if settings.require_approval or warnings:
+        item = queue_store.enqueue(
+            image_path=image.local_path,
+            caption=caption,
+            alt_text=alt_text,
+            scene=asdict(image.scene),
+            warnings=warnings,
+        )
+        console.log(f"[magenta]queued for approval[/] id={item.id}")
+        return PipelineResult(
+            posted=False,
+            queued=True,
+            skipped_reason="awaiting_approval",
+            image_path=str(image.local_path),
+            caption=caption,
+            public_url=None,
+            media_id=None,
+        )
+
+    return _upload_and_post(
+        image_path=image.local_path,
+        caption=caption,
+        alt_text=alt_text,
+    )
+
+
+def _upload_and_post(
+    image_path: Path, caption: str, alt_text: str
+) -> PipelineResult:
+    public_url = upload_and_get_public_url(image_path)
     console.log(f"[green]uploaded[/] {public_url}")
-
-    media_id = post_image(public_url, caption)
+    try:
+        media_id = post_image(public_url, caption, alt_text=alt_text)
+    except PolicyWarning as exc:
+        console.log(f"[red]policy warning — kill-switch engaged[/] {exc}")
+        return PipelineResult(
+            posted=False,
+            queued=False,
+            skipped_reason=f"policy_warning: {exc}",
+            image_path=str(image_path),
+            caption=caption,
+            public_url=public_url,
+            media_id=None,
+        )
     console.log(f"[green]posted[/] media_id={media_id}")
-
     return PipelineResult(
-        image=image,
+        posted=True,
+        queued=False,
+        skipped_reason=None,
+        image_path=str(image_path),
         caption=caption,
         public_url=public_url,
         media_id=media_id,
-        posted=True,
     )
+
+
+def drain_approved() -> list[PipelineResult]:
+    """Publish all items previously approved via `influencer approve`."""
+    results: list[PipelineResult] = []
+    verdict = preflight()
+    if not verdict.ok:
+        console.log(f"[red]preflight refused[/] {verdict.reason}")
+        return results
+    while (item := queue_store.pop_approved()) is not None:
+        console.log(f"[blue]draining approved[/] {item.id}")
+        results.append(
+            _upload_and_post(
+                image_path=Path(item.image_path),
+                caption=item.caption,
+                alt_text=item.alt_text,
+            )
+        )
+    return results
