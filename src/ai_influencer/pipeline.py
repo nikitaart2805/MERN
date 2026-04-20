@@ -3,7 +3,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from . import db, notifier, queue_store
+from . import db, inspiration, notifier, phash, queue_store
 from .caption_agent import generate_caption
 from .character import get_character
 from .config import settings
@@ -12,6 +12,7 @@ from .instagram import PolicyWarning, post_image
 from .linters import lint_caption
 from .metadata import c2pa_sign, tag_ai_generated
 from .moderation import check_image, check_prompt_safe
+from .mutation import MutatedPost, mutate
 from .optimizer import sample_optimized_scene
 from .prompts import build_alt_text, build_prompt
 from .safety import preflight
@@ -242,6 +243,121 @@ def _upload_and_post(
         public_url=public_url,
         media_id=media_id,
         scene=scene,
+    )
+
+
+def run_inspired(
+    output_dir: Path = Path("output"),
+    inspiration_id: str | None = None,
+    max_phash_retries: int = 3,
+    dry_run: bool = False,
+) -> PipelineResult:
+    """Generate a post inspired by a saved reference, mutated to evade similarity detection."""
+    verdict = preflight()
+    if not verdict.ok:
+        return PipelineResult(
+            posted=False, queued=False,
+            skipped_reason=f"preflight: {verdict.reason}",
+            image_path=None, caption="", public_url=None, media_id=None,
+        )
+
+    rec = inspiration.get(inspiration_id) if inspiration_id else inspiration.random_pick()
+    if rec is None:
+        return PipelineResult(
+            posted=False, queued=False,
+            skipped_reason="no_inspiration_records",
+            image_path=None, caption="", public_url=None, media_id=None,
+        )
+
+    character = get_character(settings.character_name)
+    mutated: MutatedPost | None = None
+    for _ in range(3):
+        candidate = mutate(rec, character)
+        if candidate is not None:
+            mutated = candidate
+            break
+    if mutated is None:
+        return PipelineResult(
+            posted=False, queued=False,
+            skipped_reason="mutation_failed_lint",
+            image_path=None, caption="", public_url=None, media_id=None,
+        )
+    console.log(f"[cyan]inspired by {rec.id}[/] location={mutated.scene.location!r}")
+
+    image: GeneratedImage | None = None
+    refs = [Path(p) for p in rec.keyframes if Path(p).exists()]
+    for attempt in range(1, max_phash_retries + 1):
+        candidate = generate(character, mutated.scene, output_dir)
+        verdict_p = phash.check(candidate.local_path, refs)
+        if verdict_p.ok:
+            console.log(f"[green]phash ok[/] distance={verdict_p.min_distance}")
+            image = candidate
+            break
+        console.log(
+            f"[yellow]phash too close[/] {verdict_p.min_distance} < {phash.MIN_DISTANCE}, "
+            f"attempt {attempt}, regenerating"
+        )
+        try:
+            candidate.local_path.unlink()
+        except OSError:
+            pass
+
+    if image is None:
+        return PipelineResult(
+            posted=False, queued=False,
+            skipped_reason="phash_too_similar_after_retries",
+            image_path=None, caption=mutated.caption,
+            public_url=None, media_id=None,
+            scene=asdict(mutated.scene),
+        )
+
+    mod = check_image(image.local_path)
+    if mod.violations:
+        return PipelineResult(
+            posted=False, queued=False,
+            skipped_reason=f"image_blocked: {mod.violations}",
+            image_path=str(image.local_path), caption=mutated.caption,
+            public_url=None, media_id=None, scene=asdict(mutated.scene),
+        )
+    image.warnings = list(mod.warnings)
+
+    alt_text = (
+        f"AI-generated image of fictional adult woman {character.name}, "
+        f"wearing {mutated.scene.outfit}, {mutated.scene.pose}, {mutated.scene.location}."
+    )
+    tag_ai_generated(image.local_path, character.name, alt_text)
+    signed = c2pa_sign(image.local_path)
+    if signed != image.local_path:
+        image.local_path = signed
+
+    if dry_run:
+        return PipelineResult(
+            posted=False, queued=False, skipped_reason="dry_run",
+            image_path=str(image.local_path), caption=mutated.caption,
+            public_url=None, media_id=None, scene=asdict(mutated.scene),
+        )
+
+    if settings.require_approval or image.warnings:
+        item = queue_store.enqueue(
+            image_path=image.local_path,
+            caption=mutated.caption,
+            alt_text=alt_text,
+            scene=asdict(mutated.scene),
+            warnings=image.warnings,
+        )
+        notifier.notify_queued(image.local_path, item.id, mutated.caption)
+        return PipelineResult(
+            posted=False, queued=True, skipped_reason="awaiting_approval",
+            image_path=str(image.local_path), caption=mutated.caption,
+            public_url=None, media_id=None, scene=asdict(mutated.scene),
+        )
+
+    return _upload_and_post(
+        image_path=image.local_path,
+        caption=mutated.caption,
+        alt_text=alt_text,
+        scene=asdict(mutated.scene),
+        character_name=character.name,
     )
 
 

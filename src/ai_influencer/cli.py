@@ -8,11 +8,20 @@ from apscheduler.triggers.cron import CronTrigger
 from rich.console import Console
 from rich.table import Table
 
-from . import db, dm_agent, insights as insights_mod, queue_store, state, training, video
+from . import (
+    db,
+    dm_agent,
+    inspiration,
+    insights as insights_mod,
+    queue_store,
+    state,
+    training,
+    video,
+)
 from .character import list_characters
 from .config import settings
 from .instagram import post_reel, post_story
-from .pipeline import drain_approved, run_once
+from .pipeline import drain_approved, run_inspired, run_once
 from .safety import preflight
 from .storage import upload_and_get_public_url
 
@@ -143,6 +152,70 @@ def preflight_check() -> None:
         console.print("[green]OK[/] safe to post")
     else:
         console.print(f"[red]BLOCKED[/] {verdict.reason}")
+
+
+@app.command("inspire")
+def inspire_add(url: str = typer.Argument(..., help="TikTok/Reels/YT-shorts URL")) -> None:
+    """Save a reference video, extract its abstract pattern."""
+    rec = inspiration.add(url)
+    console.print(f"[green]added[/] id={rec.id} scene={rec.pattern.get('scene_type','?')}")
+
+
+@app.command("inspire-list")
+def inspire_list() -> None:
+    """List saved inspirations."""
+    items = inspiration.list_all()
+    if not items:
+        console.print("[yellow]no inspirations yet[/]")
+        return
+    table = Table(title="Inspirations")
+    table.add_column("id")
+    table.add_column("added")
+    table.add_column("scene")
+    table.add_column("mood")
+    table.add_column("url")
+    for it in items:
+        ts = datetime.fromtimestamp(it.added_at).strftime("%Y-%m-%d %H:%M")
+        table.add_row(
+            it.id,
+            ts,
+            (it.pattern.get("scene_type") or "?")[:30],
+            (it.pattern.get("mood") or "?")[:30],
+            it.url[:50],
+        )
+    console.print(table)
+
+
+@app.command("inspire-remove")
+def inspire_remove(id_prefix: str) -> None:
+    if inspiration.remove(id_prefix):
+        console.print(f"[red]removed[/] {id_prefix}")
+    else:
+        console.print(f"[yellow]not found[/] {id_prefix}")
+
+
+@app.command("inspire-post")
+def inspire_post(
+    inspiration_id: str = typer.Option("", help="Specific inspiration id; random if empty"),
+    output: Path = typer.Option(Path("output"), help="Output directory"),
+    dry_run: bool = typer.Option(False),
+) -> None:
+    """Generate a mutated post inspired by a saved reference."""
+    result = run_inspired(
+        output_dir=output,
+        inspiration_id=inspiration_id or None,
+        dry_run=dry_run,
+    )
+    if result.posted:
+        console.print(f"[bold green]POSTED[/] media_id={result.media_id}")
+    elif result.queued:
+        console.print(f"[bold magenta]QUEUED[/] awaiting approval")
+    else:
+        console.print(f"[bold yellow]SKIPPED[/] {result.skipped_reason}")
+    if result.image_path:
+        console.print(f"image: {result.image_path}")
+    if result.caption:
+        console.print(f"caption:\n{result.caption}")
 
 
 @app.command("dm-reply")

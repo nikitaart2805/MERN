@@ -15,7 +15,9 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from . import db, dm_agent, pipeline, queue_store
+from fastapi import Form
+
+from . import db, dm_agent, inspiration, pipeline, queue_store
 from .config import settings
 
 app = FastAPI(title="AI Influencer approval")
@@ -57,7 +59,7 @@ a { color:#7fd1ff; }
 </style></head><body>
 <h1>Pending ({count})</h1>
 <div class="toolbar">
-  <a href="/history">history</a> · <a href="/state">state</a>
+  <a href="/history">history</a> · <a href="/state">state</a> · <a href="/inspiration">inspiration</a>
 </div>
 {cards}
 {empty}
@@ -137,6 +139,57 @@ def history(_: str = Depends(_auth)) -> HTMLResponse:
             count=len(rows), cards=body, empty=""
         ).replace("Pending", "History")
     )
+
+
+@app.get("/inspiration", response_class=HTMLResponse)
+def inspiration_page(_: str = Depends(_auth)) -> HTMLResponse:
+    items = inspiration.list_all()
+    rows = []
+    for it in items:
+        pat = it.pattern or {}
+        rows.append(
+            f"<div class='card'>"
+            f"<p class='muted'>{_ts(it.added_at)} · id={it.id}</p>"
+            f"<p><a href='{_escape(it.url)}' target='_blank'>{_escape(it.url[:80])}</a></p>"
+            f"<p><b>{_escape(pat.get('scene_type',''))}</b> · {_escape(pat.get('mood',''))}</p>"
+            f"<pre>{_escape(it.title[:200])}</pre>"
+            f"<form method='post' action='/inspiration/delete/{it.id}'>"
+            f"<button class='reject' type='submit'>Remove</button></form>"
+            f"</div>"
+        )
+    form = (
+        "<div class='card'>"
+        "<form method='post' action='/inspiration/add'>"
+        "<input name='url' placeholder='https://www.tiktok.com/@user/video/...' "
+        "style='width:100%;padding:10px;font-size:16px;border-radius:6px;border:1px solid #333;background:#111;color:#eee'>"
+        "<br><br><button class='approve' type='submit'>Add inspiration</button>"
+        "</form></div>"
+    )
+    body = form + "".join(rows)
+    return HTMLResponse(
+        TEMPLATE.format(count=len(items), cards=body, empty="").replace(
+            "Pending", "Inspiration"
+        )
+    )
+
+
+@app.post("/inspiration/add")
+def inspiration_add(url: str = Form(...), _: str = Depends(_auth)) -> RedirectResponse:
+    inspiration.add(url)
+    return RedirectResponse("/inspiration", status_code=303)
+
+
+@app.post("/inspiration/delete/{id_}")
+def inspiration_delete(id_: str, _: str = Depends(_auth)) -> RedirectResponse:
+    inspiration.remove(id_)
+    return RedirectResponse("/inspiration", status_code=303)
+
+
+@app.post("/inspired-post")
+def inspired_post(_: str = Depends(_auth)) -> RedirectResponse:
+    """One-click: pick a random inspiration → mutate → generate → queue."""
+    pipeline.run_inspired()
+    return RedirectResponse("/", status_code=303)
 
 
 @app.get("/state", response_class=HTMLResponse)
